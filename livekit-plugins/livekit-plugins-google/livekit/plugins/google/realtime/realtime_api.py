@@ -158,6 +158,38 @@ def _warn_vertex_scheduling_unsupported() -> None:
     )
 
 
+# Above MINIMAL thinking, the Gemini API closes these models' sessions with 1007 on any tool
+# response that sets `scheduling`, whatever its value (#8911), and rejects BLOCKING tools.
+MODELS_WITH_BACKGROUND_REASONING: tuple[str, ...] = ("gemini-4-live",)
+
+
+def _thinks_above_minimal(
+    model: str, use_vertexai: bool, thinking_config: NotGivenOr[types.ThinkingConfig]
+) -> bool:
+    if use_vertexai or not any(tag in model for tag in MODELS_WITH_BACKGROUND_REASONING):
+        return False
+    if not is_given(thinking_config) or thinking_config.thinking_level is None:
+        return False
+    return thinking_config.thinking_level not in (
+        types.ThinkingLevel.MINIMAL,
+        types.ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
+    )
+
+
+def _warn_blocking_rejected_by_thinking(model: str) -> None:
+    logger.warning(
+        f"tool_behavior=BLOCKING will be ignored: '{model}' rejects BLOCKING tools when "
+        "thinking_level is above MINIMAL."
+    )
+
+
+def _warn_scheduling_rejected_by_thinking(model: str) -> None:
+    logger.warning(
+        f"tool_response_scheduling will be ignored: '{model}' rejects scheduling on tool "
+        "responses when thinking_level is above MINIMAL."
+    )
+
+
 def _get_1008_error_hint(error_message: str) -> str | None:
     """
     Generate a hint for WebSocket 1008 policy violation errors.
@@ -337,13 +369,15 @@ class RealtimeModel(llm.RealtimeModel):
             proactivity (bool, optional): Whether to enable proactive audio. Defaults to False.
             realtime_input_config (RealtimeInputConfig, optional): The configuration for realtime input. Defaults to None.
             context_window_compression (ContextWindowCompressionConfig, optional): The configuration for context window compression. Defaults to None.
-            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere.
+            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere. gemini-4-live rejects BLOCKING when thinking_level is above MINIMAL.
             tool_response_scheduling (FunctionResponseScheduling, optional): The scheduling for tool response. Default scheduling is WHEN_IDLE.
             session_resumption (SessionResumptionConfig, optional): The configuration for session resumption. Defaults to None.
             thinking_config (ThinkingConfig, optional): Native audio thinking configuration.
                 thinking_level is not supported by gemini-3.8-live on the Gemini API.
                 gemini-4-live accepts thinking_level (MINIMAL / LOW / HIGH; omitted = MINIMAL)
                 but rejects thinking_budget.
+                On gemini-4-live above MINIMAL, tool responses carry no scheduling, so a
+                result that wants no reply still gets a spoken answer.
             conn_options (APIConnectOptions, optional): The configuration for the API connection. Defaults to DEFAULT_API_CONNECT_OPTIONS.
 
         Raises:
@@ -435,6 +469,15 @@ class RealtimeModel(llm.RealtimeModel):
                 "Omit thinking_level or use 'gemini-3.8-live-extended-thinking'."
             )
 
+        if _thinks_above_minimal(model, use_vertexai, thinking_config):
+            if tool_behavior == types.Behavior.BLOCKING:
+                raise ValueError(
+                    f"Model '{model}' does not support tool_behavior=BLOCKING when thinking_level "
+                    "is above MINIMAL. Use NON_BLOCKING or lower thinking_level to MINIMAL."
+                )
+            if is_given(tool_response_scheduling):
+                _warn_scheduling_rejected_by_thinking(model)
+
         self._opts = _RealtimeOptions(
             model=model,
             api_key=gemini_api_key,
@@ -515,7 +558,12 @@ class RealtimeModel(llm.RealtimeModel):
             self._opts.temperature = temperature
 
         if is_given(tool_behavior):
-            self._opts.tool_behavior = tool_behavior
+            if tool_behavior == types.Behavior.BLOCKING and _thinks_above_minimal(
+                self._opts.model, self._opts.vertexai, self._opts.thinking_config
+            ):
+                _warn_blocking_rejected_by_thinking(self._opts.model)
+            else:
+                self._opts.tool_behavior = tool_behavior
 
         if is_given(tool_response_scheduling):
             self._opts.tool_response_scheduling = tool_response_scheduling
@@ -658,8 +706,11 @@ class RealtimeSession(llm.RealtimeSession):
             should_restart = True
 
         if is_given(tool_behavior) and self._opts.tool_behavior != tool_behavior:
-            self._opts.tool_behavior = tool_behavior
-            should_restart = True
+            if tool_behavior == types.Behavior.BLOCKING and self._above_minimal_thinking():
+                _warn_blocking_rejected_by_thinking(self._opts.model)
+            else:
+                self._opts.tool_behavior = tool_behavior
+                should_restart = True
 
         if (
             is_given(tool_response_scheduling)
@@ -668,6 +719,10 @@ class RealtimeSession(llm.RealtimeSession):
             self._opts.tool_response_scheduling = tool_response_scheduling
             if self._opts.vertexai:
                 _warn_vertex_scheduling_unsupported()
+            elif _thinks_above_minimal(
+                self._opts.model, self._opts.vertexai, self._opts.thinking_config
+            ):
+                _warn_scheduling_rejected_by_thinking(self._opts.model)
             # no need to restart
 
         if is_given(tool_choice):
@@ -747,6 +802,24 @@ class RealtimeSession(llm.RealtimeSession):
 
         self._sync_chat_ctx(chat_ctx)
 
+    def _above_minimal_thinking(self) -> bool:
+        return _thinks_above_minimal(
+            self._opts.model, self._opts.vertexai, self._opts.thinking_config
+        )
+
+    def _supports_silent_scheduling(self) -> bool:
+        # vertex drops `scheduling`, and Gemini reads it only on NON_BLOCKING tools
+        return (
+            not self._opts.vertexai
+            and self._opts.tool_behavior == types.Behavior.NON_BLOCKING
+            and not self._above_minimal_thinking()
+        )
+
+    def _tool_response_scheduling(self) -> NotGivenOr[types.FunctionResponseScheduling]:
+        if self._above_minimal_thinking():
+            return NOT_GIVEN
+        return self._opts.tool_response_scheduling
+
     def _sync_chat_ctx(
         self, chat_ctx: llm.ChatContext, *, known: llm.ChatContext | None = None
     ) -> None:
@@ -765,10 +838,7 @@ class RealtimeSession(llm.RealtimeSession):
                 append_ctx.items.append(item)
 
         if append_ctx.items:
-            # vertex drops `scheduling`, and Gemini reads it only on NON_BLOCKING tools
-            supports_silent_scheduling = (
-                not self._opts.vertexai and self._opts.tool_behavior == types.Behavior.NON_BLOCKING
-            )
+            supports_silent_scheduling = self._supports_silent_scheduling()
             if not supports_silent_scheduling and (
                 silenced := [
                     item.name
@@ -776,17 +846,22 @@ class RealtimeSession(llm.RealtimeSession):
                     if item.type == "function_call_output" and not item.reply_required
                 ]
             ):
+                fix = (
+                    "lower thinking_level to MINIMAL"
+                    if self._above_minimal_thinking()
+                    else "pass tool_behavior=NON_BLOCKING"
+                )
                 logger.warning(
-                    "a tool result wants no reply, but Gemini will answer it anyway; pass "
-                    "tool_behavior=NON_BLOCKING to keep it silent. Sending it regardless, "
-                    "since an unanswered call blocks the session.",
+                    f"a tool result wants no reply, but Gemini will answer it anyway; {fix} "
+                    "to keep it silent. Sending it regardless, since an unanswered call "
+                    "blocks the session.",
                     extra={"functions": silenced},
                 )
 
             tool_results = get_tool_results_for_realtime(
                 append_ctx,
                 vertexai=self._opts.vertexai,
-                tool_response_scheduling=self._opts.tool_response_scheduling,
+                tool_response_scheduling=self._tool_response_scheduling(),
                 supports_silent_scheduling=supports_silent_scheduling,
                 synthetic_call_ids=self._synthetic_call_ids,
             )
@@ -1651,7 +1726,7 @@ class RealtimeSession(llm.RealtimeSession):
                     is_error=True,
                 ),
                 vertexai=self._opts.vertexai,
-                tool_response_scheduling=self._opts.tool_response_scheduling,
+                tool_response_scheduling=self._tool_response_scheduling(),
                 send_id=bool(fnc_call.id),
             )
             for fnc_call in function_calls
