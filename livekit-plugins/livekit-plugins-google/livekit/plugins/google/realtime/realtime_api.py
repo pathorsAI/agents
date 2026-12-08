@@ -102,6 +102,7 @@ KNOWN_VERTEXAI_MODELS: frozenset[str] = frozenset(
 # See: https://ai.google.dev/gemini-api/docs/models#gemini-2.5-flash-live
 KNOWN_GEMINI_API_MODELS: frozenset[str] = frozenset(
     {
+        "gemini-4-live",
         "gemini-3.8-live",
         "gemini-3.8-live-extended-thinking",
         "gemini-3.1-flash-live-preview",
@@ -112,8 +113,9 @@ KNOWN_GEMINI_API_MODELS: frozenset[str] = frozenset(
 
 # generate_reply() appends a "." user turn so Gemini sees a completed turn. These models
 # answer that placeholder with an empty turn instead, so they must not get it, and take
-# reply instructions as a user turn instead.
-MODELS_WITHOUT_REPLY_PLACEHOLDER: tuple[str, ...] = ("3.1", "3.8")
+# reply instructions as a user turn instead. "4-live" also covers variants such as
+# gemini-4-live-translate.
+MODELS_WITHOUT_REPLY_PLACEHOLDER: tuple[str, ...] = ("3.1", "3.8", "4-live")
 
 
 def _needs_reply_placeholder(model: str) -> bool:
@@ -121,8 +123,9 @@ def _needs_reply_placeholder(model: str) -> bool:
 
 
 # These models declare tools NON_BLOCKING unless the client says otherwise. Sending nothing
-# would leave the server async while we still treat the tools as blocking.
-MODELS_DEFAULT_NON_BLOCKING: tuple[str, ...] = ("3.8",)
+# would leave the server async while we still treat the tools as blocking. Gemini 4 Live
+# keeps 3.8 Live's function-calling behaviour, so it gets the same default.
+MODELS_DEFAULT_NON_BLOCKING: tuple[str, ...] = ("3.8", "4-live")
 
 
 def _default_tool_behavior(model: str) -> NotGivenOr[types.Behavior]:
@@ -334,11 +337,13 @@ class RealtimeModel(llm.RealtimeModel):
             proactivity (bool, optional): Whether to enable proactive audio. Defaults to False.
             realtime_input_config (RealtimeInputConfig, optional): The configuration for realtime input. Defaults to None.
             context_window_compression (ContextWindowCompressionConfig, optional): The configuration for context window compression. Defaults to None.
-            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live), and to the server default (BLOCKING) elsewhere.
+            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere.
             tool_response_scheduling (FunctionResponseScheduling, optional): The scheduling for tool response. Default scheduling is WHEN_IDLE.
             session_resumption (SessionResumptionConfig, optional): The configuration for session resumption. Defaults to None.
             thinking_config (ThinkingConfig, optional): Native audio thinking configuration.
                 thinking_level is not supported by gemini-3.8-live on the Gemini API.
+                gemini-4-live accepts thinking_level (MINIMAL / LOW / HIGH; omitted = MINIMAL)
+                but rejects thinking_budget.
             conn_options (APIConnectOptions, optional): The configuration for the API connection. Defaults to DEFAULT_API_CONNECT_OPTIONS.
 
         Raises:
