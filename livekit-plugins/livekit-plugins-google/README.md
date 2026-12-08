@@ -27,6 +27,7 @@ For model/API pairs that appear incompatible, the plugin logs a warning and lets
 
 The following models are supported by Gemini Developer API:
 
+- gemini-4-live
 - gemini-3.8-live
 - gemini-3.8-live-extended-thinking
 - gemini-3.1-flash-live-preview
@@ -34,6 +35,8 @@ The following models are supported by Gemini Developer API:
 - gemini-2.5-flash-native-audio-preview-12-2025
 
 On the Gemini Developer API, `gemini-3.8-live` does not support `thinking_config.thinking_level`. Use `gemini-3.8-live-extended-thinking` for configurable thinking.
+
+`gemini-4-live` accepts `thinking_config.thinking_level` (`MINIMAL`, `LOW`, `HIGH`; omitting it means `MINIMAL`) but rejects `thinking_budget`. Like `gemini-3.8-live`, it declares tools `NON_BLOCKING` by default and does not get the `generate_reply()` placeholder turn.
 
 And these on Vertex AI:
 

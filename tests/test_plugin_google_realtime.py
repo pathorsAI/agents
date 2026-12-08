@@ -23,6 +23,7 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize(
     ("model", "vertexai"),
     [
+        ("gemini-4-live", False),
         ("gemini-3.8-live", False),
         ("gemini-3.8-live", True),
         ("gemini-3.8-live-extended-thinking", False),
@@ -53,6 +54,7 @@ def test_model_api_compatibility(
 @pytest.mark.parametrize(
     ("model", "vertexai"),
     [
+        ("gemini-4-live", True),
         ("gemini-3.8-live-extended-thinking", True),
         ("gemini-3.1-flash-live-preview", True),
         ("gemini-2.5-flash-native-audio-preview-12-2025", True),
@@ -111,6 +113,8 @@ def test_gemini_3_8_live_rejects_thinking_level(
         ("gemini-3.8-live-extended-thinking", False),
         ("models/gemini-3.8-live-extended-thinking", False),
         ("gemini-3.1-flash-live-preview", False),
+        ("gemini-4-live", False),
+        ("models/gemini-4-live", False),
     ],
 )
 async def test_thinking_level_reaches_connect_config(
@@ -1074,6 +1078,8 @@ async def test_failed_send_with_a_queued_update_replays_each_item_once(
     [
         ("gemini-3.8-live", types.Behavior.NON_BLOCKING),
         ("gemini-3.8-live-extended-thinking", types.Behavior.NON_BLOCKING),
+        ("gemini-4-live", types.Behavior.NON_BLOCKING),
+        ("gemini-4-live-translate", types.Behavior.NON_BLOCKING),
         ("gemini-3.1-flash-live-preview", None),
         ("gemini-2.5-flash-native-audio-preview-12-2025", None),
     ],
@@ -1129,6 +1135,7 @@ def test_explicit_tool_behavior_wins_over_the_model_default(
     ("model", "expected"),
     [
         ("gemini-3.8-live", [("user", "<instructions>\nGreet the guest.\n</instructions>")]),
+        ("gemini-4-live", [("user", "<instructions>\nGreet the guest.\n</instructions>")]),
         (
             "gemini-3.1-flash-live-preview",
             [("user", "<instructions>\nGreet the guest.\n</instructions>")],
