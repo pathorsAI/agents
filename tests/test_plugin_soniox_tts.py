@@ -22,7 +22,12 @@ import pytest
 from livekit.agents import APIStatusError
 from livekit.agents.tts import AudioEmitter
 from livekit.plugins import soniox
-from livekit.plugins.soniox.tts import _Connection
+from livekit.plugins.soniox.tts import (
+    EAGER_HEAD_MAX_LEN,
+    _carry_delivery_tags,
+    _Connection,
+    _first_clause_end,
+)
 
 pytestmark = [
     pytest.mark.plugin("soniox"),
@@ -208,6 +213,7 @@ async def _synthesize(
     fake: _FakeConnection,
     *,
     chunk_delays: list[float] | None = None,
+    chunks: list[str] | None = None,
     **tts_kwargs: Any,
 ) -> int:
     tts = soniox.TTS(api_key="fake-key", **tts_kwargs)
@@ -218,10 +224,11 @@ async def _synthesize(
     tts._current_connection = _fake_current_connection  # type: ignore[method-assign]
 
     stream = tts.stream()
-    delays = chunk_delays or [0.01] * len(SENTENCES)
+    chunks = chunks or SENTENCES
+    delays = chunk_delays or [0.01] * len(chunks)
 
     async def _push() -> None:
-        for chunk, delay in zip(SENTENCES, delays, strict=True):
+        for chunk, delay in zip(chunks, delays, strict=True):
             stream.push_text(chunk)
             await asyncio.sleep(delay)
         stream.end_input()
@@ -340,3 +347,88 @@ async def test_reduce_silence_rejected_on_unsupported_model() -> None:
     with pytest.raises(ValueError, match="reduce_silence"):
         tts.update_options(model="tts-rt-v1")
     assert tts._opts.model == "tts-rt-v2"
+
+
+def _texts_by_stream(fake: _FakeConnection) -> list[list[str]]:
+    return [
+        [text for sid, text, end in fake.send_calls if sid == stream_id and not end]
+        for stream_id in fake.registered_ids
+    ]
+
+
+async def test_eager_first_clause_gets_its_own_stream() -> None:
+    fake = _FakeConnection()
+    chunks = ["好的", "，", "請問", "您的車牌號碼是多少呢？"]
+    frames = await _synthesize(fake, chunks=chunks, eager_first_clause=True)
+
+    assert frames > 0
+    head, rest = _texts_by_stream(fake)
+    assert head == ["好的，"]
+    assert "".join(rest) == "請問您的車牌號碼是多少呢？"
+    # the clause's stream is ended before the rest is sent
+    head_id = fake.registered_ids[0]
+    assert fake.send_calls[:2] == [(head_id, "好的，", False), (head_id, "", True)]
+    assert fake.max_open_streams == 1
+
+
+async def test_eager_first_clause_is_off_by_default() -> None:
+    fake = _FakeConnection()
+    await _synthesize(fake, chunks=["好的", "，", "請問", "您的車牌號碼是多少呢？"])
+
+    assert _texts_by_stream(fake) == [["好的，請問您的車牌號碼是多少呢？"]]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param(["您好，這裡是客服中心，請問有什麼可以幫您？"], id="pre-written text"),
+        pytest.param(["請問您的", "車牌號碼", "是多少呢？"], id="reply is one clause"),
+        pytest.param(["總共是 1,", "200 元。"], id="comma inside a number"),
+        pytest.param(["x" * EAGER_HEAD_MAX_LEN, "，然後呢？"], id="first clause too long"),
+    ],
+)
+async def test_eager_first_clause_leaves_reply_whole(chunks: list[str]) -> None:
+    fake = _FakeConnection()
+    frames = await _synthesize(fake, chunks=chunks, eager_first_clause=True)
+
+    assert frames > 0
+    assert _texts_by_stream(fake) == [["".join(chunks)]]
+
+
+async def test_eager_first_clause_repeats_delivery_tag() -> None:
+    fake = _FakeConnection()
+    chunks = ["[happy] 好的", "，", "沒問題", "。"]
+    await _synthesize(fake, chunks=chunks, eager_first_clause=True)
+
+    assert _texts_by_stream(fake) == [["[happy] 好的，"], ["[happy] 沒問題。"]]
+
+
+@pytest.mark.parametrize(
+    ("text", "end"),
+    [
+        ("好的，請", 3),
+        ("好的，", None),  # nothing after the comma yet
+        ("好的。」請", 4),
+        ("Sure, I", 5),
+        ("Sure,", None),
+        ("1,200 元", None),
+        ("[happy] 好的，請", 11),
+        ("[warm, softly] 嗯", None),  # punctuation inside a tag
+        ("，請問", None),  # nothing spoken before the comma
+    ],
+)
+def test_first_clause_end(text: str, end: int | None) -> None:
+    assert _first_clause_end(text) == end
+
+
+@pytest.mark.parametrize(
+    ("head", "rest", "carried"),
+    [
+        ("[happy] 好的，", "請問", "[happy] 請問"),
+        ("[laughs] 好的，", "請問", "請問"),
+        ("[happy] 好的，", "[calm] 請問", "[calm] 請問"),
+        ("好的，", "請問", "請問"),
+    ],
+)
+def test_carry_delivery_tags(head: str, rest: str, carried: str) -> None:
+    assert _carry_delivery_tags(head, rest) == carried
