@@ -492,22 +492,22 @@ class SynthesizeStream(tts.SynthesizeStream):
                 async for data in self._input_ch:
                     if self._cancelled.is_set():
                         break
-                    flush = isinstance(data, self._FlushSentinel)
                     if pending_head is not None:
-                        decided = (
-                            (None, pending_head.buffered) if flush else pending_head.push(data)
-                        )
+                        if isinstance(data, self._FlushSentinel):
+                            decided: tuple[str | None, str] | None = (None, pending_head.buffered)
+                        else:
+                            decided = pending_head.push(data)
                         if decided is None:
                             continue
                         pending_head = None
-                        head, data = decided
+                        head, rest = decided
                         head_fut.set_result(head)
-                        if data:
-                            sent_stream.push_text(data)
-                        if flush:
+                        if rest:
+                            sent_stream.push_text(rest)
+                        if isinstance(data, self._FlushSentinel):
                             sent_stream.flush()
                         continue
-                    if flush:
+                    if isinstance(data, self._FlushSentinel):
                         sent_stream.flush()
                         continue
                     sent_stream.push_text(data)
