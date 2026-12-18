@@ -18,6 +18,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import time
 import weakref
 from dataclasses import dataclass, field, replace
@@ -64,6 +65,95 @@ MAX_STREAM_AGE = 90.0  # seconds
 # assumed to support reduce_silence; the server still rejects unknown models.
 MODELS_WITHOUT_SILENCE_REDUCTION = frozenset({"tts-rt-v1", "tts-rt-v1-preview"})
 
+# eager_first_clause: the server holds a stream's text until roughly 25 characters
+# have arrived or text_end is sent (measured against tts-rt-v2), so a short reply
+# only starts playing once the LLM has finished it. Ending a stream right after the
+# first clause gets that clause spoken while the rest is still being generated.
+EAGER_HEAD_MAX_LEN = 24  # no clause end this early: leave the reply to the normal path
+# Text already buffered past the clause end when it is found. An LLM streams a few
+# characters at a time; more than this is pre-written text (say()), which gains
+# nothing from being split and would only get a seam.
+EAGER_HEAD_MAX_LOOKAHEAD = 8
+_CJK_CLAUSE_END = "，、；：。？！"
+_ASCII_CLAUSE_END = ",;:?!"  # only before whitespace, so "1,200" and "3:30" stay whole
+_CLAUSE_TRAIL = _CJK_CLAUSE_END + "」』”’）》…!?"
+_AUDIO_TAG_RE = re.compile(r"\[([a-z][a-z -]*)\]")
+# Audio tags that set the delivery of the words after them (see
+# https://soniox.com/docs/tts/concepts/emotion-and-tone). Streams are isolated, so a
+# tag in the eager clause is repeated at the start of the next stream. Sound and
+# pause tags ([laughs], [pause]) are one-off events and are not repeated.
+_DELIVERY_TAGS = frozenset(
+    {
+        "happy", "sad", "angry", "excited", "nervous", "fearful", "surprised", "annoyed",
+        "relieved", "disappointed", "curious", "delighted", "calm", "warm", "stern",
+        "serious", "playful", "sarcastic", "flirty", "deadpan", "sincerely", "reassuringly",
+        "dramatically", "mockingly", "whispering", "softly", "loudly", "shouting",
+        "muttering", "slowly", "quickly", "rushed", "drawn out", "hesitantly",
+        "high-pitched", "low voice", "monotone", "breathy", "raspy", "trembling voice",
+        "shaky",
+    }
+)  # fmt: skip
+
+
+def _first_clause_end(text: str) -> int | None:
+    """Index just past the first clause of ``text``, or None when it has not ended yet.
+
+    A clause needs at least one spoken character, never ends inside a ``[tag]`` or
+    ``<tag>``, and is only confirmed once a character after its punctuation is known.
+    """
+    in_tag = False
+    spoken = False
+    for i, ch in enumerate(text):
+        if in_tag:
+            in_tag = ch not in "]>"
+        elif ch in "[<":
+            in_tag = True
+        elif ch.isalnum():
+            spoken = True
+        elif not spoken:
+            continue
+        elif ch in _CJK_CLAUSE_END or ch == "\n":
+            end = i + 1
+            while end < len(text) and text[end] in _CLAUSE_TRAIL:
+                end += 1
+            return end if end < len(text) else None
+        elif ch in _ASCII_CLAUSE_END:
+            if i + 1 >= len(text):
+                return None
+            if text[i + 1].isspace():
+                return i + 1
+    return None
+
+
+def _carry_delivery_tags(head: str, rest: str) -> str:
+    """Prefix ``rest`` with the delivery tags of ``head`` unless it sets its own."""
+    if rest.lstrip().startswith("["):
+        return rest
+    tags = [tag for tag in _AUDIO_TAG_RE.findall(head) if tag in _DELIVERY_TAGS]
+    if not tags:
+        return rest
+    return "".join(f"[{tag}] " for tag in tags) + rest.lstrip()
+
+
+class _EagerHead:
+    """Buffers the start of a reply until its first clause is known."""
+
+    def __init__(self) -> None:
+        self.buffered = ""
+
+    def push(self, text: str) -> tuple[str | None, str] | None:
+        """None while undecided, else ``(clause or None, text for the sentence stream)``."""
+        self.buffered += text
+        end = _first_clause_end(self.buffered)
+        if end is None:
+            if len(self.buffered) < EAGER_HEAD_MAX_LEN:
+                return None
+            return None, self.buffered
+        if end > EAGER_HEAD_MAX_LEN or len(self.buffered) - end > EAGER_HEAD_MAX_LOOKAHEAD:
+            return None, self.buffered
+        head, rest = self.buffered[:end], self.buffered[end:]
+        return head, _carry_delivery_tags(head, rest)
+
 
 def _validate_reduce_silence(model: str, reduce_silence: bool) -> None:
     if reduce_silence and model in MODELS_WITHOUT_SILENCE_REDUCTION:
@@ -108,6 +198,7 @@ class TTS(tts.TTS):
         tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
         stream_idle_timeout: float = DEFAULT_STREAM_IDLE_TIMEOUT,
         client_reference_id: str | None = None,
+        eager_first_clause: bool = False,
     ) -> None:
         """Initialize instance of Soniox Text-to-Speech API service.
 
@@ -136,6 +227,11 @@ class TTS(tts.TTS):
             client_reference_id (str): Optional client-defined identifier recorded with each
                 request in Soniox usage logs, e.g. to attribute cost to a session. Does not need
                 to be unique. Optional.
+            eager_first_clause (bool): Speak the first clause of a streamed reply (up to its
+                first comma or sentence end) in a stream of its own, ended at once, so audio
+                starts while the LLM is still writing the rest. The server otherwise waits
+                for about 25 characters or the end of the text. The clause and the rest are
+                separate streams, so intonation restarts between them. Defaults to False.
         """
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=True),
@@ -168,6 +264,7 @@ class TTS(tts.TTS):
             api_key=api_key,
             stream_idle_timeout=stream_idle_timeout,
             client_reference_id=client_reference_id,
+            eager_first_clause=eager_first_clause,
         )
         self._session = http_session
         self._sentence_tokenizer = (
@@ -366,6 +463,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         finalized (text_end) before the server's own timer can kill it
         mid-synthesis; the next sentence starts a fresh stream. Only complete
         sentences are ever sent, so every rotation lands on a natural boundary.
+
+        With ``eager_first_clause`` the reply's first clause goes out first in a
+        stream of its own (see EAGER_HEAD_MAX_LEN).
         """
         request_id = utils.shortuuid()
 
@@ -380,15 +480,43 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         sent_stream = self._tts._sentence_tokenizer.stream()
 
+        # resolves to the eager first clause, or None when the reply has none
+        head_fut: asyncio.Future[str | None] = asyncio.get_event_loop().create_future()
+        pending_head = _EagerHead() if self._opts.eager_first_clause else None
+        if pending_head is None:
+            head_fut.set_result(None)
+
         async def _input_task() -> None:
-            async for data in self._input_ch:
-                if self._cancelled.is_set():
-                    break
-                if isinstance(data, self._FlushSentinel):
-                    sent_stream.flush()
-                    continue
-                sent_stream.push_text(data)
-            sent_stream.end_input()
+            nonlocal pending_head
+            try:
+                async for data in self._input_ch:
+                    if self._cancelled.is_set():
+                        break
+                    if pending_head is not None:
+                        if isinstance(data, self._FlushSentinel):
+                            decided: tuple[str | None, str] | None = (None, pending_head.buffered)
+                        else:
+                            decided = pending_head.push(data)
+                        if decided is None:
+                            continue
+                        pending_head = None
+                        head, rest = decided
+                        head_fut.set_result(head)
+                        if rest:
+                            sent_stream.push_text(rest)
+                        if isinstance(data, self._FlushSentinel):
+                            sent_stream.flush()
+                        continue
+                    if isinstance(data, self._FlushSentinel):
+                        sent_stream.flush()
+                        continue
+                    sent_stream.push_text(data)
+                if pending_head is not None and pending_head.buffered:
+                    sent_stream.push_text(pending_head.buffered)
+                sent_stream.end_input()
+            finally:
+                if not head_fut.done():
+                    head_fut.set_result(None)
 
         input_t = asyncio.create_task(_input_task(), name="soniox-tts-stream-input")
 
@@ -397,6 +525,15 @@ class SynthesizeStream(tts.SynthesizeStream):
         sent_iter = sent_stream.__aiter__()
 
         try:
+            head = await head_fut
+            if head and head.strip() and not self._cancelled.is_set():
+                self._mark_started()
+                active = await self._open_stream(output_emitter, request_id)
+                active.texts.append(head)
+                active.connection.send_text(active.stream_id, head, text_end=False)
+                await self._finalize_stream(active, output_emitter, request_id)
+                active = None
+
             while not self._cancelled.is_set():
                 if next_task is None:
                     next_task = asyncio.ensure_future(sent_iter.__anext__())
@@ -575,6 +712,7 @@ class _TTSOptions:
     api_key: str
     stream_idle_timeout: float
     client_reference_id: str | None = None
+    eager_first_clause: bool = False
 
 
 @dataclass
